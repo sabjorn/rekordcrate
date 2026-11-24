@@ -401,9 +401,24 @@ impl<RW: Read + Write + Seek> Database<RW> {
 
     /// Adds a row to the table of its type, allocating a new page when needed.
     pub fn add_row<RowT: RowVariant>(&mut self, row: RowT) -> RekordcrateResult<RowRef> {
+        self.add_row_with_slack(row, 0)
+    }
+
+    /// Adds a row to the table of its type, leaving `slack_bytes` of unused page heap after it.
+    ///
+    /// Rekordbox leaves spare space after the rows of some tables, which the row itself does not
+    /// use. The rule behind it is not known, but the amount can be read off the exports it
+    /// writes: eight bytes after the rows of the history and tag tables, and more after a track
+    /// row. Players have been reported to depend on a row being given a certain amount of space,
+    /// so this is not only a matter of writing the same bytes as Rekordbox.
+    pub fn add_row_with_slack<RowT: RowVariant>(
+        &mut self,
+        row: RowT,
+        slack_bytes: u16,
+    ) -> RekordcrateResult<RowRef> {
         let page_type = RowT::PAGE_TYPE;
         let row = row.into_row();
-        let row_size = row.heap_bytes_required(());
+        let row_size = row.heap_bytes_required(()).saturating_add(slack_bytes);
         // Checked up front: failing after the fallback below would leave an empty page behind.
         self.check_row_size(row_size)?;
         let mut pending_row = Some(row);
