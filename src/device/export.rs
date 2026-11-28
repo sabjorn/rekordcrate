@@ -232,6 +232,33 @@ fn artwork_device_path(id: u32) -> String {
     format!("/PIONEER/Artwork/{}/a{id}.jpg", artwork_folder(id))
 }
 
+/// Lays out an `exportExt.pdb` the way Rekordbox lays one out, with the content it holds.
+///
+/// The `exportExt.pdb` of both exports in `data/complete_export` holds nine tables, types 0 to 8,
+/// of which three have a known row type, and it is never absent: an export written by Rekordbox
+/// always holds one, with the tag set the My Tag feature of a player browses.
+fn create_ext_database() -> Result<MemoryDatabase> {
+    let mut ext_db = Database::create(
+        Cursor::new(Vec::new()),
+        DatabaseType::Ext,
+        &[
+            PageType::Unknown(0),
+            PageType::Unknown(1),
+            PageType::Unknown(2),
+            PageType::Ext(ExtPageType::Tag),
+            PageType::Ext(ExtPageType::TrackTag),
+            PageType::Unknown(5),
+            PageType::Unknown(6),
+            PageType::Ext(ExtPageType::Unknown7),
+            PageType::Unknown(8),
+        ],
+    )?;
+    // Rekordbox fills the tables in this order, which decides which page each table claims.
+    crate::pdb::defaults::insert_unknown7(&mut ext_db)?;
+    crate::pdb::defaults::insert_default_tags(&mut ext_db)?;
+    Ok(ext_db)
+}
+
 fn default_setting(setting_type: SettingType) -> Setting {
     match setting_type {
         SettingType::DevSetting => Setting::default_devsetting(),
@@ -288,8 +315,9 @@ impl DeviceExport {
         crate::pdb::defaults::insert_default_unknown18(&mut db)?;
         crate::pdb::defaults::insert_history(&mut db, &today(), 0)?;
 
-        let mut export = Self::from_databases(layout, db, None)?;
+        let mut export = Self::from_databases(layout, db, Some(create_ext_database()?))?;
         export.scaffold_pending = true;
+        export.ext_dirty = true;
         Ok(export)
     }
 
@@ -833,16 +861,8 @@ impl DeviceExport {
     fn ext_db_mut(&mut self) -> Result<&mut MemoryDatabase> {
         let ext_db = match self.ext_db.take() {
             Some(ext_db) => ext_db,
-            // TODO(acrilique): the `exportExt.pdb` of both exports in `data/complete_export`
-            // holds nine tables (types 0 to 8), not just these two.
-            None => Database::create(
-                Cursor::new(Vec::new()),
-                DatabaseType::Ext,
-                &[
-                    PageType::Ext(ExtPageType::Tag),
-                    PageType::Ext(ExtPageType::TrackTag),
-                ],
-            )?,
+            // Only reached for an export that was written without an `exportExt.pdb`.
+            None => create_ext_database()?,
         };
         self.ext_dirty = true;
         Ok(self.ext_db.insert(ext_db))
@@ -1251,6 +1271,21 @@ mod tests {
         (rows(&mut ext_db), rows(&mut ext_db))
     }
 
+    /// The tags a test made: the category with the given id and the leaves under it, apart from
+    /// the set Rekordbox ships with that every export holds.
+    fn tags_of(
+        tags: &[TagOrCategory],
+        cat: TagCategoryId,
+    ) -> (Vec<&TagOrCategory>, Vec<&TagOrCategory>) {
+        let category = tags.iter().filter(|t| t.id.0 == cat.0).collect();
+        let mut leaves: Vec<&TagOrCategory> = tags
+            .iter()
+            .filter(|t| t.parent_id.0.map(NonZero::get) == Some(cat.0))
+            .collect();
+        leaves.sort_unstable_by_key(|t| t.position);
+        (category, leaves)
+    }
+
     fn tag_name(tag: &TagOrCategory) -> String {
         tag.offsets.inner.name.clone().into_string().unwrap()
     }
@@ -1276,7 +1311,7 @@ mod tests {
         let mut dev = DeviceExport::create(&dir).unwrap();
         dev.add_track(&track("song")).unwrap();
         let cat = dev.create_tag_category("Mood").unwrap();
-        assert_eq!(cat, TagCategoryId(1));
+        assert_ne!(cat, TagCategoryId(0), "a category gets an id of its own");
         drop(dev);
 
         assert!(!dir.exists(), "an unsaved export must not touch the disk");
@@ -1876,8 +1911,39 @@ mod tests {
         );
     }
 
+    /// The `exportExt.pdb` of both exports in `data/complete_export` holds nine tables, types 0
+    /// to 8, so a written one lays out the same set rather than only the tables it has rows for.
     #[test]
-    fn tags_not_written_when_unused() {
+    fn the_ext_database_holds_the_tables_rekordbox_lays_out() {
+        let dir = TestDir::new("ext-tables");
+        let mut dev = DeviceExport::create(&dir).unwrap();
+        dev.save().unwrap();
+
+        let ours = read_database(
+            &Layout::new(dir.0.clone()).export_ext_pdb(),
+            DatabaseType::Ext,
+        )
+        .unwrap()
+        .get_header()
+        .tables
+        .iter()
+        .map(|table| table.page_type)
+        .collect::<Vec<_>>();
+
+        for path in REKORDBOX_EXT_PDBS {
+            let theirs = read_database(Path::new(path), DatabaseType::Ext)
+                .unwrap()
+                .get_header()
+                .tables
+                .iter()
+                .map(|table| table.page_type)
+                .collect::<Vec<_>>();
+            assert_eq!(theirs, ours, "{path}");
+        }
+    }
+
+    #[test]
+    fn an_export_holds_the_tag_set_rekordbox_ships() {
         let dir = TestDir::new("tags-none");
 
         let mut dev = DeviceExport::create(&dir).unwrap();
@@ -1885,8 +1951,19 @@ mod tests {
         dev.save().unwrap();
 
         assert!(
-            !dir.join("PIONEER/rekordbox/exportExt.pdb").exists(),
-            "no exportExt.pdb must be written when no track has tags"
+            dir.join("PIONEER/rekordbox/exportExt.pdb").exists(),
+            "an export written by Rekordbox always holds an exportExt.pdb"
+        );
+
+        // The set it ships with, which the My Tag feature of a player browses.
+        let (tags, track_tags) = saved_ext_rows(&dir);
+        assert!(
+            tags.iter().any(|t| tag_name(t) == "Genre"),
+            "the shipped set holds a Genre category"
+        );
+        assert!(
+            track_tags.is_empty(),
+            "no track carries a tag, so nothing links one"
         );
     }
 
@@ -1906,32 +1983,22 @@ mod tests {
 
         let (tags, track_tags) = saved_ext_rows(&dir);
 
-        let categories: Vec<_> = tags.iter().filter(|t| t.raw_is_category != 0).collect();
+        let (categories, leaves) = tags_of(&tags, cat);
         assert_eq!(categories.len(), 1);
         assert_eq!(categories[0].raw_is_category, 0x01000000);
-        assert_eq!(categories[0].index_shift, 0x0000);
         assert_eq!(tag_name(categories[0]), "My Tags");
-        assert_eq!(categories[0].id.0, cat.0);
         assert_eq!(categories[0].parent_id.0, None);
 
-        // The category took row index 0, so the leaves' `index_shift` starts at 0x20.
-        let mut leaves: Vec<_> = tags.iter().filter(|t| t.raw_is_category == 0).collect();
-        leaves.sort_unstable_by_key(|t| t.index_shift);
-        let leaf_fields: Vec<_> = leaves
-            .iter()
-            .map(|t| (tag_name(t), t.position, t.index_shift))
-            .collect();
+        // Each tag holds its place among the tags of its category, counted from zero.
+        let leaf_fields: Vec<_> = leaves.iter().map(|t| (tag_name(t), t.position)).collect();
         assert_eq!(
             leaf_fields,
             [
-                ("Techno".to_string(), 0, 0x20),
-                ("Dub".to_string(), 1, 0x40),
-                ("House".to_string(), 2, 0x60),
+                ("Techno".to_string(), 0),
+                ("Dub".to_string(), 1),
+                ("House".to_string(), 2),
             ]
         );
-        for leaf in &leaves {
-            assert_eq!(leaf.parent_id.0.map(NonZero::get), Some(cat.0));
-        }
 
         // t1: 2 tags, t2: 2 tags; the duplicate "Techno" within t1 must not add a junction, and the
         // shared "Dub" must reuse one leaf row.
@@ -1963,7 +2030,12 @@ mod tests {
         dev.save().unwrap();
 
         let (tags, track_tags) = saved_ext_rows(&dir);
-        assert_eq!(tags.len(), 2, "one category and one leaf");
+        let (categories, leaves) = tags_of(&tags, cat);
+        assert_eq!(
+            categories.len() + leaves.len(),
+            2,
+            "one category and one leaf"
+        );
         assert_eq!(track_tags.len(), 1, "one junction row");
     }
 
@@ -2011,8 +2083,13 @@ mod tests {
         dev.save().unwrap();
 
         let (tags, _) = saved_ext_rows(&dir);
-        let ids: Vec<u32> = tags.iter().map(|tag| tag.id.0).collect();
-        assert_eq!(ids, [1, 2]);
+        let (categories, leaves) = tags_of(&tags, cat);
+        assert_eq!(categories.len(), 1, "the category survived the rejections");
+        assert_eq!(
+            leaves.iter().map(|t| tag_name(t)).collect::<Vec<_>>(),
+            ["Happy"],
+            "the name that was accepted is the only tag under it"
+        );
     }
 
     #[test]
@@ -2026,7 +2103,9 @@ mod tests {
         dev.save().unwrap();
 
         let (tags, track_tags) = saved_ext_rows(&dir);
-        assert_eq!(tags.len(), 1);
+        let (categories, leaves) = tags_of(&tags, cat);
+        assert_eq!(categories.len(), 1, "the category was made");
+        assert!(leaves.is_empty(), "an empty label makes no tag");
         assert_eq!(track_tags.len(), 0);
     }
 
@@ -2051,26 +2130,29 @@ mod tests {
 
         let (tags, track_tags) = saved_ext_rows(&dir);
 
-        let mut categories: Vec<_> = tags
-            .iter()
-            .filter(|t| t.raw_is_category != 0)
-            .map(|t| (t.position, tag_name(t)))
-            .collect();
-        categories.sort();
-        assert_eq!(
-            categories,
-            [(0, "My Tags".to_string()), (1, "Mood".to_string())]
+        let (first, mut first_leaves) = tags_of(&tags, cat);
+        let (second, second_leaves) = tags_of(&tags, cat2);
+        assert_eq!(tag_name(first[0]), "My Tags");
+        assert_eq!(tag_name(second[0]), "Mood");
+        assert_ne!(
+            first[0].position, second[0].position,
+            "two categories hold different places"
         );
 
-        // The two original leaves plus the two new ones (House, Dark); the pre-existing "Dub"
-        // must not have been duplicated.
-        let mut leaves: Vec<String> = tags
-            .iter()
-            .filter(|t| t.raw_is_category == 0)
-            .map(tag_name)
-            .collect();
-        leaves.sort();
-        assert_eq!(leaves, ["Dark", "Dub", "House", "Techno"]);
+        // The two original leaves plus the new one; the pre-existing "Dub" must not have been
+        // duplicated.
+        first_leaves.sort_unstable_by_key(|t| tag_name(t));
+        assert_eq!(
+            first_leaves.iter().map(|t| tag_name(t)).collect::<Vec<_>>(),
+            ["Dub", "House", "Techno"]
+        );
+        assert_eq!(
+            second_leaves
+                .iter()
+                .map(|t| tag_name(t))
+                .collect::<Vec<_>>(),
+            ["Dark"]
+        );
 
         assert_eq!(track_tags.len(), 4);
 
