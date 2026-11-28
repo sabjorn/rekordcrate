@@ -42,7 +42,7 @@ use crate::device::layout::artwork_folder;
 use crate::device::layout::{Layout, DAT_FILES};
 use crate::device::playlist::{get_playlists, PlaylistNode};
 use crate::device::settings::Settings;
-use crate::device::track::{Track, ON};
+use crate::device::track::{track_row_slack, Track, ON};
 use crate::pdb::ext::{
     ExtPageType, ParentId, TagId, TagOrCategory, TagOrCategoryStrings, TrackTag,
 };
@@ -50,9 +50,10 @@ use crate::pdb::io::Database;
 use crate::pdb::offset_array::OffsetArrayContainer;
 use crate::pdb::string::DeviceSQLString;
 use crate::pdb::{
-    Album, AlbumId, Artist, ArtistId, Artwork, ArtworkId, DatabaseType, Genre, GenreId, Key, KeyId,
-    Label, LabelId, PageHeapObject, PageType, PlainPageType, PlaylistEntry, PlaylistTreeNode,
-    PlaylistTreeNodeId, RowVariant, Subtype, Track as PdbTrack, TrackId, TrailingName,
+    Album, AlbumId, Artist, ArtistId, Artwork, ArtworkId, DatabaseType, Genre, GenreId, History,
+    Key, KeyId, Label, LabelId, PageHeapObject, PageType, PlainPageType, PlaylistEntry,
+    PlaylistTreeNode, PlaylistTreeNodeId, RowVariant, Subtype, Track as PdbTrack, TrackId,
+    TrailingName,
 };
 use crate::setting::{Setting, SettingType};
 use crate::util::{ForeignKeyKind, MaybeCalculated, Rating};
@@ -197,6 +198,34 @@ impl TagIndex {
     }
 }
 
+/// Today's date, in the `YYYY-MM-DD` form that an export records.
+fn today() -> String {
+    let days = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_secs() / 86_400)
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    // Days since the epoch to a date, shifting the year to start in March so that the leap day
+    // falls at the end of it.
+    let era_days = days + 719_468;
+    let era = era_days.div_euclid(146_097);
+    let day_of_era = era_days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 /// Id-derived `Artwork.path`: `/PIONEER/Artwork/{folder}/a{id}.jpg` (thumbnail; `_m` not tracked).
 #[cfg(feature = "artwork")]
 fn artwork_device_path(id: u32) -> String {
@@ -256,6 +285,8 @@ impl DeviceExport {
         crate::pdb::defaults::insert_default_colors(&mut db)?;
         crate::pdb::defaults::insert_default_columns(&mut db)?;
         crate::pdb::defaults::insert_default_menus(&mut db)?;
+        crate::pdb::defaults::insert_default_unknown18(&mut db)?;
+        crate::pdb::defaults::insert_history(&mut db, &today(), 0)?;
 
         let mut export = Self::from_databases(layout, db, None)?;
         export.scaffold_pending = true;
@@ -381,6 +412,20 @@ impl DeviceExport {
         })
     }
 
+    /// Records in the history row how many tracks the export holds.
+    ///
+    /// An export written by Rekordbox holds one such row, and it counts the tracks: the export
+    /// in `data/complete_export/empty` holds no tracks and records none, the one in
+    /// `data/complete_export/demo_tracks` holds two and records two. The count is a fixed-width
+    /// field, so it is written in place.
+    fn record_track_count(&mut self) -> Result<()> {
+        let count = u32::try_from(self.track_ids.len()).unwrap_or(u32::MAX);
+        if let Some(history) = self.db.iter_rows::<History>()?.next()? {
+            history.num_tracks = count;
+        }
+        Ok(())
+    }
+
     /// Write the export to disk.
     ///
     /// Every file is written to a temporary sibling and renamed into place, and `export.pdb`
@@ -389,6 +434,7 @@ impl DeviceExport {
     /// save.
     pub fn save(&mut self) -> Result<()> {
         fs::create_dir_all(self.layout.rekordbox_dir())?;
+        self.record_track_count()?;
 
         if self.scaffold_pending {
             fs::create_dir_all(self.layout.usbanlz_dir())?;
@@ -568,7 +614,10 @@ impl DeviceExport {
 
         let track_id = self.next_track_id;
         pdb_track.id = TrackId(track_id);
-        self.db.add_row(pdb_track)?;
+        // The space a track row is given is the row itself plus whatever is needed to reach the
+        // footprint Rekordbox gives one, which is unused heap rather than part of the row.
+        let slack = track_row_slack(&pdb_track);
+        self.db.add_row_with_slack(pdb_track, slack)?;
 
         self.next_track_id += 1;
         self.track_ids.insert(track_id);
@@ -1592,24 +1641,69 @@ mod tests {
         assert_eq!(indices, [1, 2, 3, 4], "entry indices must be dense from 1");
     }
 
+    /// An export written by Rekordbox holds one history row, counting the tracks it holds and
+    /// dated when it was written: the export in `data/complete_export/empty` records no tracks,
+    /// the one in `data/complete_export/demo_tracks` records two for its two tracks.
     #[test]
-    fn add_track_auto_pads_under_minimum_row_size() {
-        let dir = TestDir::new("autopad");
+    fn the_history_row_counts_the_tracks_of_the_export() {
+        let dir = TestDir::new("history");
+
+        let mut dev = DeviceExport::create(&dir).unwrap();
+        dev.save().unwrap();
+        let mut dev = DeviceExport::open(&dir).unwrap();
+        let empty = rows::<History>(&mut dev.db);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].num_tracks, 0);
+        assert_eq!(empty[0].version.clone().into_string().unwrap(), "1000");
+
+        for title in ["one", "two"] {
+            dev.add_track(&Track {
+                title: title.into(),
+                file_path: format!("/Contents/{title}.mp3"),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        dev.save().unwrap();
+
+        let mut dev = DeviceExport::open(&dir).unwrap();
+        let filled = rows::<History>(&mut dev.db);
+        assert_eq!(filled.len(), 1, "an export holds one history row");
+        assert_eq!(filled[0].num_tracks, 2);
+    }
+
+    #[test]
+    fn a_track_row_is_given_the_space_rekordbox_gives_one() {
+        let dir = TestDir::new("footprint");
 
         let mut dev = DeviceExport::create(&dir).unwrap();
         dev.add_track(&Track {
             title: "tiny".into(),
+            comment: "a comment".into(),
             ..Default::default()
         })
         .unwrap();
         dev.save().unwrap();
 
         let mut dev = DeviceExport::open(&dir).unwrap();
-        let row = rows::<PdbTrack>(&mut dev.db).remove(0);
-        let comment = row.offsets.inner.comment.into_string().unwrap();
+        let page = dev
+            .db
+            .iter_pages(PageType::Plain(PlainPageType::Tracks))
+            .unwrap()
+            .filter_map(|page| Ok(page.content.as_data().map(|_| page.header.used_size)))
+            .next()
+            .unwrap()
+            .unwrap();
         assert!(
-            !comment.is_empty() && comment.chars().all(|c| c == ' '),
-            "auto-pad must grow the comment with spaces only, got {comment:?}"
+            page >= crate::device::track::TRACK_ROW_FOOTPRINT,
+            "a track row was given {page} bytes of heap"
+        );
+
+        // What the track holds is written as given: the space is left unused after the row.
+        let row = rows::<PdbTrack>(&mut dev.db).remove(0);
+        assert_eq!(
+            row.offsets.inner.comment.into_string().unwrap(),
+            "a comment"
         );
     }
 
