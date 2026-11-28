@@ -19,11 +19,16 @@ use crate::pdb::{
 use crate::util::{ColorIndex, FileType, MaybeCalculated, Rating};
 use crate::Result;
 
-/// Minimum allocated (4-byte-aligned) size of a Track row, in bytes. A CDJ-350 crashes entering
-/// its "TRACK" menu when any track row is shorter than this; 221 was the smallest value found to
-/// avoid the crash (by trial and error). [`DeviceExport::add_track`](crate::DeviceExport::add_track)
-/// pads `comment` to satisfy it; the low-level [`pdb`](crate::pdb) layer does not enforce it.
-pub(crate) const MIN_TRACK_ROW_SIZE: u16 = 221;
+/// The page heap a track row is given, in bytes, counting the row itself and the unused space
+/// after it.
+///
+/// Rekordbox leaves room after a track row: in the export in
+/// `data/complete_export/demo_tracks` the track rows of a page sit 336, 348, 336, 336, 384 and
+/// 384 bytes apart, where the rows themselves need fewer. A CDJ-350 has been reported to crash
+/// entering its "TRACK" menu when a track row is given less than 221 bytes, which this is well
+/// clear of. The space is left unused rather than filled, so nothing a track holds is changed to
+/// reach it.
+pub(crate) const TRACK_ROW_FOOTPRINT: u16 = 336;
 
 /// The string value of the PDB's boolean-like string fields when they are on.
 pub(crate) const ON: &str = "ON";
@@ -54,8 +59,8 @@ pub struct Track {
     pub remixer: String,
     /// Original performer, distinct from `artist` (covers/reworks).
     pub orig_artist: String,
-    /// Free-text comment. Padded with trailing spaces when the row would fall under the minimum
-    /// size some players need; trailing spaces are trimmed when reading back.
+    /// Free-text comment, written as given: the space a row needs to reach the footprint
+    /// Rekordbox gives one is left unused after the row rather than taken out of this.
     pub comment: String,
     /// ISRC, in rekordbox's mangled format.
     pub isrc: String,
@@ -114,11 +119,16 @@ fn allocated_row_size(row: &PdbTrack) -> u16 {
     row.heap_bytes_required(()).next_multiple_of(4)
 }
 
+/// The unused heap to leave after a track row so that it is given the footprint Rekordbox gives
+/// one.
+pub(crate) fn track_row_slack(row: &PdbTrack) -> u16 {
+    TRACK_ROW_FOOTPRINT.saturating_sub(allocated_row_size(row))
+}
+
 impl Track {
     /// The foreign-key ids (and the track's own id) are left at 0 for the caller to fill.
     pub(crate) fn to_row(&self) -> Result<PdbTrack> {
         let track = self;
-        // Only `comment` grows below; hoist the rest so they're encoded once.
         let isrc = DeviceSQLString::new(&track.isrc)?;
         let lyricist = DeviceSQLString::new(&track.lyricist)?;
         let message = DeviceSQLString::new(&track.message)?;
@@ -143,7 +153,7 @@ impl Track {
             DeviceSQLString::empty()
         };
 
-        let mut pdb_track = PdbTrack {
+        let pdb_track = PdbTrack {
             // Reverse-engineered constants observed on fresh Rekordbox track rows.
             subtype: Subtype(0x24),
             index_shift: 0,
@@ -200,7 +210,7 @@ impl Track {
                     unknown_string7: DeviceSQLString::empty(),
                     analyze_path,
                     analyze_date: DeviceSQLString::empty(),
-                    comment: DeviceSQLString::empty(),
+                    comment: DeviceSQLString::new(&track.comment)?,
                     title,
                     unknown_string8: DeviceSQLString::empty(),
                     filename,
@@ -208,17 +218,6 @@ impl Track {
                 },
             },
         };
-
-        // `comment` absorbs the padding up to `MIN_TRACK_ROW_SIZE`: trailing spaces are harmless
-        // in free text.
-        let mut comment = track.comment.clone();
-        loop {
-            pdb_track.offsets.inner.comment = DeviceSQLString::new(&comment)?;
-            if allocated_row_size(&pdb_track) >= MIN_TRACK_ROW_SIZE {
-                break;
-            }
-            comment.push(' ');
-        }
 
         Ok(pdb_track)
     }

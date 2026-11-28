@@ -42,7 +42,7 @@ use crate::device::layout::artwork_folder;
 use crate::device::layout::{Layout, DAT_FILES};
 use crate::device::playlist::{get_playlists, PlaylistNode};
 use crate::device::settings::Settings;
-use crate::device::track::{Track, ON};
+use crate::device::track::{track_row_slack, Track, ON};
 use crate::pdb::ext::{
     ExtPageType, ParentId, TagId, TagOrCategory, TagOrCategoryStrings, TrackTag,
 };
@@ -568,7 +568,10 @@ impl DeviceExport {
 
         let track_id = self.next_track_id;
         pdb_track.id = TrackId(track_id);
-        self.db.add_row(pdb_track)?;
+        // The space a track row is given is the row itself plus whatever is needed to reach the
+        // footprint Rekordbox gives one, which is unused heap rather than part of the row.
+        let slack = track_row_slack(&pdb_track);
+        self.db.add_row_with_slack(pdb_track, slack)?;
 
         self.next_track_id += 1;
         self.track_ids.insert(track_id);
@@ -1593,23 +1596,37 @@ mod tests {
     }
 
     #[test]
-    fn add_track_auto_pads_under_minimum_row_size() {
-        let dir = TestDir::new("autopad");
+    fn a_track_row_is_given_the_space_rekordbox_gives_one() {
+        let dir = TestDir::new("footprint");
 
         let mut dev = DeviceExport::create(&dir).unwrap();
         dev.add_track(&Track {
             title: "tiny".into(),
+            comment: "a comment".into(),
             ..Default::default()
         })
         .unwrap();
         dev.save().unwrap();
 
         let mut dev = DeviceExport::open(&dir).unwrap();
-        let row = rows::<PdbTrack>(&mut dev.db).remove(0);
-        let comment = row.offsets.inner.comment.into_string().unwrap();
+        let page = dev
+            .db
+            .iter_pages(PageType::Plain(PlainPageType::Tracks))
+            .unwrap()
+            .filter_map(|page| Ok(page.content.as_data().map(|_| page.header.used_size)))
+            .next()
+            .unwrap()
+            .unwrap();
         assert!(
-            !comment.is_empty() && comment.chars().all(|c| c == ' '),
-            "auto-pad must grow the comment with spaces only, got {comment:?}"
+            page >= crate::device::track::TRACK_ROW_FOOTPRINT,
+            "a track row was given {page} bytes of heap"
+        );
+
+        // What the track holds is written as given: the space is left unused after the row.
+        let row = rows::<PdbTrack>(&mut dev.db).remove(0);
+        assert_eq!(
+            row.offsets.inner.comment.into_string().unwrap(),
+            "a comment"
         );
     }
 
