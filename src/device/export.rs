@@ -243,7 +243,7 @@ impl DeviceExport {
             PageType::Unknown(15),
             PageType::Plain(PlainPageType::Columns),
             PageType::Plain(PlainPageType::Menu),
-            PageType::Unknown(18),
+            PageType::Plain(PlainPageType::Unknown18),
             PageType::Plain(PlainPageType::History),
         ];
 
