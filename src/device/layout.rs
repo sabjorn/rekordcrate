@@ -117,6 +117,24 @@ impl Layout {
             .join(artwork_folder(id))
             .join(format!("a{id}_m.jpg"))
     }
+
+    /// Where the audio file of a track belongs on the device.
+    ///
+    /// Rekordbox holds the audio of a track under the artist and the album it names, cutting
+    /// each name to what a path allows, and a track naming no album is held under a name
+    /// standing for that.
+    #[must_use]
+    pub fn contents_file(&self, artist: &str, album: &str, filename: &str) -> PathBuf {
+        let directory = |name: &str, unknown: &str| {
+            let name = name.trim();
+            let name = if name.is_empty() { unknown } else { name };
+            cut_to_length(&replace_path_characters(name), MAX_PATH_PART)
+        };
+        self.contents_dir()
+            .join(directory(artist, UNKNOWN_ARTIST))
+            .join(directory(album, UNKNOWN_ALBUM))
+            .join(cut_file_name(&replace_path_characters(filename)))
+    }
 }
 
 /// Five-digit folder name Rekordbox files artwork `id` under: `id / 20 + 1`, zero-padded.
@@ -253,5 +271,95 @@ mod tests {
     #[test]
     fn anlz_folder_takes_surrogate_pairs_as_two_code_units() {
         assert_eq!(anlz_folder("/Contents/Artist/🚀.flac"), "P074/00012258");
+    }
+}
+
+/// Longest a part of a path below `Contents` is allowed to be.
+///
+/// Rekordbox cuts the name of an artist, an album or a file to this, which the exports it writes
+/// bear out: nothing in them is longer, and the names it had to cut end exactly here.
+const MAX_PATH_PART: usize = 48;
+
+/// Name standing in for the album of a track that names none, as Rekordbox writes it.
+const UNKNOWN_ALBUM: &str = "UnknownAlbum";
+
+/// Name standing in for the artist of a track that names none.
+///
+/// No export we have holds a track without an artist, so this follows the name used for an
+/// album.
+const UNKNOWN_ARTIST: &str = "UnknownArtist";
+
+/// Replaces the characters that a part of a path cannot hold.
+fn replace_path_characters(name: &str) -> String {
+    name.replace(['/', ':'], "_")
+}
+
+/// Cuts a name to a number of characters, counting characters rather than bytes so that a name
+/// holding more than ASCII is not cut through the middle of one.
+fn cut_to_length(name: &str, length: usize) -> String {
+    name.chars().take(length).collect()
+}
+
+/// Cuts the name of a file, keeping the extension so that the file is still what it was.
+fn cut_file_name(filename: &str) -> String {
+    if filename.chars().count() <= MAX_PATH_PART {
+        return filename.to_owned();
+    }
+    match filename.rsplit_once('.') {
+        Some((stem, extension)) => {
+            let room = MAX_PATH_PART.saturating_sub(extension.chars().count() + 1);
+            format!("{}.{extension}", cut_to_length(stem, room))
+        }
+        None => cut_to_length(filename, MAX_PATH_PART),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// Rekordbox holds the audio of a track under the artist and the album it names, and a track
+    /// naming no album is held under a name standing in for one. The export in
+    /// `data/complete_export/demo_tracks` records its first track at
+    /// `/Contents/Loopmasters/UnknownAlbum/Demo Track 1.mp3`, which is what this reproduces.
+    #[test]
+    fn contents_file_follows_a_real_export() {
+        let layout = Layout::new(PathBuf::from("/device"));
+        let path = layout.contents_file("Loopmasters", "", "Demo Track 1.mp3");
+        assert_eq!(
+            path.strip_prefix("/device").unwrap().to_string_lossy(),
+            "Contents/Loopmasters/UnknownAlbum/Demo Track 1.mp3"
+        );
+    }
+
+    /// A name longer than a path part allows is cut, and a file name keeps its extension so that
+    /// the file is still what it was.
+    #[test]
+    fn long_names_are_cut_to_what_a_path_holds() {
+        let layout = Layout::new(PathBuf::from("/device"));
+        let long = "a".repeat(80);
+        let path = layout.contents_file(&long, &long, &format!("{long}.aif"));
+        let parts: Vec<&str> = path
+            .strip_prefix("/device/Contents")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split('/')
+            .collect();
+        assert_eq!(parts[0].chars().count(), MAX_PATH_PART);
+        assert_eq!(parts[1].chars().count(), MAX_PATH_PART);
+        assert_eq!(parts[2].chars().count(), MAX_PATH_PART);
+        assert!(parts[2].ends_with(".aif"));
+    }
+
+    /// A slash or a colon in a name would make a path part of its own, so neither survives.
+    #[test]
+    fn path_characters_are_replaced() {
+        let layout = Layout::new(PathBuf::from("/device"));
+        let path = layout.contents_file("AC/DC", "Live:1979", "a/b.mp3");
+        assert_eq!(
+            path.strip_prefix("/device").unwrap().to_string_lossy(),
+            "Contents/AC_DC/Live_1979/a_b.mp3"
+        );
     }
 }
