@@ -9,11 +9,14 @@
 //! Default rows for colors, columns, and menus used in Pioneer database exports.
 //! This is what Rekordbox inserts when you create a new export without configuring anything.
 
+use super::ext::{ParentId, TagId, TagOrCategory, TagOrCategoryStrings, Unknown7};
 use super::io::Database;
+use super::offset_array::OffsetArrayContainer;
 use super::string::DeviceSQLString;
-use super::{Color, ColumnEntry, Menu, MenuVisibility};
-use crate::util::ColorIndex;
+use super::{Color, ColumnEntry, History, Menu, MenuVisibility, Subtype, Unknown18};
+use crate::util::{ColorIndex, MaybeCalculated};
 use std::io::{Read, Seek, Write};
+use std::num::NonZero;
 
 const DEFAULT_COLORS: &[(u8, ColorIndex, &str)] = &[
     (1, ColorIndex::Pink, "Pink"),
@@ -117,6 +120,196 @@ pub fn insert_default_menus<RW: Read + Write + Seek>(db: &mut Database<RW>) -> c
             visibility: *visibility,
             sort_order,
         })?;
+    }
+    Ok(())
+}
+
+/// The entries of the second, not understood set of menu entries, in the same form as [`MENU`].
+///
+/// These are identical in every export written by Rekordbox that we have seen, though a database
+/// that has been used holds a different set, so they are not a constant of the format.
+const UNKNOWN18: [(u16, u16, MenuVisibility, u8, u16); 17] = [
+    (1, 6, MenuVisibility::Hidden, 0, 0),
+    (21, 7, MenuVisibility::Hidden, 0, 0),
+    (14, 8, MenuVisibility::Hidden, 0, 0),
+    (8, 9, MenuVisibility::Hidden, 0, 0),
+    (9, 10, MenuVisibility::Hidden, 0, 0),
+    (10, 11, MenuVisibility::Hidden, 0, 0),
+    (15, 13, MenuVisibility::Hidden, 0, 0),
+    (13, 15, MenuVisibility::Hidden, 0, 0),
+    (23, 16, MenuVisibility::Hidden, 0, 0),
+    (22, 17, MenuVisibility::Hidden, 0, 0),
+    (25, 0, MenuVisibility::Visible, 1, 0),
+    (26, 1, MenuVisibility::Visible, 2, 0),
+    (2, 2, MenuVisibility::Visible, 3, 0),
+    (3, 3, MenuVisibility::Visible, 4, 0),
+    (5, 4, MenuVisibility::Visible, 5, 0),
+    (6, 5, MenuVisibility::Visible, 6, 0),
+    (11, 12, MenuVisibility::Visible, 7, 0),
+];
+
+/// The tag categories and the tags in them that Rekordbox puts in every export, as
+/// `(parent, position, id, is_category, name)`.
+///
+/// A row with no parent is a category and the rows following it are the tags in it. The ids of
+/// the tags look arbitrary, but they are the same in every export written by Rekordbox, so they
+/// are part of the tag set rather than made up per export.
+const TAGS: [(Option<u32>, u32, u32, bool, &str); 28] = [
+    (None, 0, 1, true, "Genre"),
+    (Some(1), 0, 2179428034, false, "Acid House"),
+    (Some(1), 1, 362712954, false, "Deep House"),
+    (Some(1), 2, 4258818180, false, "Techno"),
+    (Some(1), 3, 3211305494, false, "Nu Disco"),
+    (Some(1), 4, 1837410776, false, "Electro House"),
+    (Some(1), 5, 2309293472, false, "Bass Music"),
+    (Some(1), 6, 2247489588, false, "Trap"),
+    (None, 1, 2, true, "Components"),
+    (Some(2), 0, 4044416570, false, "Synth"),
+    (Some(2), 1, 168531128, false, "Vocal"),
+    (Some(2), 2, 656614702, false, "Beat"),
+    (Some(2), 3, 973268804, false, "Sub Bass"),
+    (Some(2), 4, 725093373, false, "Percussion"),
+    (Some(2), 5, 2739544171, false, "Piano"),
+    (Some(2), 6, 2572886564, false, "Dark"),
+    (Some(2), 7, 3537040097, false, "Upper"),
+    (None, 2, 3, true, "Situation"),
+    (Some(3), 0, 3464440893, false, "Main Floor"),
+    (Some(3), 1, 3767726207, false, "Second Floor"),
+    (Some(3), 2, 1932755035, false, "Lounge"),
+    (Some(3), 3, 2178301443, false, "Mid Night"),
+    (Some(3), 4, 612436637, false, "Morning"),
+    (Some(3), 5, 3188249233, false, "Build up"),
+    (Some(3), 6, 1743695786, false, "Peak Time"),
+    (Some(3), 7, 946077, false, "Build down"),
+    (None, 3, 4, true, "Untitled Column"),
+    (Some(4), 0, 701802348, false, "My Comment"),
+];
+
+/// The single row of the not understood ext table, which is the same in every known export.
+const UNKNOWN7: [u8; Unknown7::BINARY_SIZE as usize] = [
+    0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0xfa, 0xe7, 0x05, 0x03, 0x22, 0x23, 0x24,
+    0x25, 0x26, 0x03, 0x03, 0x03, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+const HISTORY_SUBTYPE: u16 = 640;
+const HISTORY_VERSION: &str = "1000";
+const ROW_SLACK_BYTES: u16 = 8;
+
+/// Adds the entries of the second, not understood set of menu entries.
+pub fn insert_default_unknown18<RW: Read + Write + Seek>(
+    db: &mut Database<RW>,
+) -> crate::Result<()> {
+    for (category_id, content_pointer, visibility, sort_order, unknown) in UNKNOWN18 {
+        db.add_row(Unknown18 {
+            category_id,
+            content_pointer,
+            visibility,
+            sort_order,
+            unknown,
+        })?;
+    }
+    Ok(())
+}
+
+/// Adds a row recording an export to the history table.
+///
+/// `date` is the date the export was written, which Rekordbox stores in `YYYY-MM-DD` form, and
+/// `num_tracks` is the number of tracks the export holds.
+pub fn insert_history<RW: Read + Write + Seek>(
+    db: &mut Database<RW>,
+    date: &str,
+    num_tracks: u32,
+) -> crate::Result<()> {
+    db.add_row_with_slack(
+        History {
+            subtype: Subtype(HISTORY_SUBTYPE),
+            index_shift: 0,
+            num_tracks,
+            date: DeviceSQLString::new(date)?,
+            version: DeviceSQLString::new(HISTORY_VERSION)?,
+            label: DeviceSQLString::empty(),
+        },
+        ROW_SLACK_BYTES,
+    )?;
+    Ok(())
+}
+
+/// Adds a tag, or a category holding tags, with the id it is given.
+///
+/// An export holds the tag set of the library it came from, keeping the ids of that library, so
+/// a tag is written with the id it already has.
+pub fn insert_tag<RW: Read + Write + Seek>(
+    db: &mut Database<RW>,
+    id: u32,
+    parent_id: u32,
+    position: u32,
+    is_category: bool,
+    name: &str,
+) -> crate::Result<()> {
+    db.add_row_with_slack(
+        TagOrCategory {
+            subtype: Subtype(TagOrCategory::SUBTYPE),
+            // Recorded when the row is stored, from the place it takes in its page.
+            index_shift: 0,
+            unknown1: 0,
+            unknown2: 0,
+            parent_id: ParentId(NonZero::new(parent_id)),
+            position,
+            id: TagId(id),
+            raw_is_category: if is_category {
+                TagOrCategory::IS_CATEGORY
+            } else {
+                0
+            },
+            offsets: OffsetArrayContainer {
+                offsets: MaybeCalculated::Calculated,
+                inner: TagOrCategoryStrings {
+                    name: DeviceSQLString::new(name)?,
+                    unknown: DeviceSQLString::empty(),
+                },
+            },
+        },
+        ROW_SLACK_BYTES,
+    )?;
+    Ok(())
+}
+
+/// Adds the row of the ext table whose purpose is not understood.
+pub fn insert_unknown7<RW: Read + Write + Seek>(db: &mut Database<RW>) -> crate::Result<()> {
+    db.add_row(Unknown7 { bytes: UNKNOWN7 })?;
+    Ok(())
+}
+
+/// Adds the tag categories and tags that tracks can be labelled with.
+pub fn insert_default_tags<RW: Read + Write + Seek>(db: &mut Database<RW>) -> crate::Result<()> {
+    for (parent, position, id, is_category, name) in TAGS {
+        db.add_row_with_slack(
+            TagOrCategory {
+                subtype: Subtype(TagOrCategory::SUBTYPE),
+                // Recorded when the row is stored, from the place it takes in its page.
+                index_shift: 0,
+                unknown1: 0,
+                unknown2: 0,
+                parent_id: ParentId(parent.and_then(NonZero::new)),
+                position,
+                id: TagId(id),
+                raw_is_category: if is_category {
+                    TagOrCategory::IS_CATEGORY
+                } else {
+                    0
+                },
+                offsets: OffsetArrayContainer {
+                    offsets: MaybeCalculated::Calculated,
+                    inner: TagOrCategoryStrings {
+                        name: DeviceSQLString::new(name)?,
+                        unknown: DeviceSQLString::empty(),
+                    },
+                },
+            },
+            ROW_SLACK_BYTES,
+        )?;
     }
     Ok(())
 }
