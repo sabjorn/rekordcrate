@@ -6,9 +6,11 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use binrw::BinRead;
+use binrw::{BinRead, BinWrite};
 use clap::{Parser, Subcommand, ValueEnum};
 use fallible_iterator::FallibleIterator;
+use rekordcrate::device::{DeviceExport, Layout, Track as DeviceTrack};
+use rekordcrate::edb::{Library, LibraryTrack};
 use rekordcrate::pdb::io::Database;
 use rekordcrate::pdb::*;
 use rekordcrate::setting::{Setting, SettingType};
@@ -16,6 +18,7 @@ use rekordcrate::{anlz::ANLZ, util::TableIndex};
 #[cfg(feature = "json")]
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -41,6 +44,27 @@ enum DumpFormat {
     Json,
 }
 
+/// Which form of a file name to record in an export.
+///
+/// A name holding a character outside ASCII can be written in more than one form, and the forms
+/// look the same but are not the same bytes. A file system is free to store a name in another
+/// form than it was given: macOS stores "ö" on a FAT file system as an "o" followed by a
+/// combining mark, where a library holds it as a single character.
+///
+/// A player was found to want the form the library holds, which is also the form Rekordbox
+/// hashes to work out where the analysis files of a track belong, so that is what is recorded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum NameForm {
+    /// The form the library holds the name in, which is what Rekordbox recorded for the file,
+    /// and what a player was found to look for.
+    #[default]
+    #[value(name = "library")]
+    Library,
+    /// The form the device stores the name in, which is what the directory of the device holds.
+    #[value(name = "device")]
+    Device,
+}
+
 #[derive(Debug, Error)]
 enum CliError {
     #[error(transparent)]
@@ -54,12 +78,42 @@ enum CliError {
 
     #[error("no SETTING_TYPE supplied nor could it be guessed for {0}!")]
     CouldNotInferSettingType(PathBuf),
+
+    #[error(transparent)]
+    IO(#[from] std::io::Error),
+
+    #[error("missing {0}")]
+    MissingArgument(&'static str),
+
+    #[error("the library holds no single playlist named {0:?}")]
+    NoSuchPlaylist(String),
 }
 
 type CliResult<T> = Result<T, CliError>;
 
 #[derive(Subcommand)]
 enum Commands {
+    /// List the playlists of a Rekordbox 5 library, or write a device export holding some of them.
+    Library {
+        /// Directory holding the library, i.e. the one with `datafile.edb` in it.
+        #[arg(value_name = "LIBRARY_DIR")]
+        path: PathBuf,
+        /// List the playlists of the library instead of writing an export.
+        #[arg(short = 'l', long)]
+        list: bool,
+        /// Playlist to put on the export. May be given more than once.
+        #[arg(short = 'p', long = "playlist", value_name = "NAME")]
+        playlists: Vec<String>,
+        /// Which form to record the name of a file in, where the device stores a name in
+        /// another form than the library holds it. Players want the form the library holds,
+        /// which is what is recorded unless this says otherwise. Write to an empty directory
+        /// when changing this, as an export records one form or the other.
+        #[arg(long, value_enum, default_value_t = NameForm::Library)]
+        name_form: NameForm,
+        /// Directory to write the export to, which must not hold one yet.
+        #[arg(value_name = "OUTPUT_DIR")]
+        output: Option<PathBuf>,
+    },
     /// List the playlist tree from a Pioneer Database (`.PDB`) file.
     ListPlaylists {
         /// File to parse.
@@ -501,6 +555,13 @@ fn run() -> CliResult<()> {
     let cli = Cli::parse();
 
     match &cli.command {
+        Commands::Library {
+            path,
+            list,
+            playlists,
+            name_form,
+            output,
+        } => library(path, *list, playlists, *name_form, output.as_deref())?,
         Commands::ListPlaylists { path } => list_playlists(path)?,
         Commands::ListSettings { path } => list_settings(path)?,
         Commands::ExportPlaylists { path, output_dir } => export_playlists(path, output_dir)?,
@@ -536,4 +597,530 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Lists the playlists of a library, or writes an export holding the named ones.
+fn library(
+    path: &Path,
+    list: bool,
+    playlist_names: &[String],
+    name_form: NameForm,
+    output: Option<&Path>,
+) -> CliResult<()> {
+    let library = Library::open(path)?;
+
+    if list {
+        print_playlists(&library, 0, 0);
+        return Ok(());
+    }
+
+    let Some(output) = output else {
+        return Err(CliError::MissingArgument(
+            "an output directory, or --list to see the playlists",
+        ));
+    };
+    if playlist_names.is_empty() {
+        return Err(CliError::MissingArgument("at least one --playlist"));
+    }
+
+    // Resolve the names first, so that nothing is written if one of them is wrong.
+    let mut selected = Vec::new();
+    for name in playlist_names {
+        let node = library
+            .find_playlist(name)
+            .ok_or_else(|| CliError::NoSuchPlaylist(name.clone()))?;
+        // A folder holds playlists rather than tracks, so naming one means every playlist in it.
+        let before = selected.len();
+        collect_playlists(&library, node, &mut selected);
+        if node.is_folder() {
+            println!(
+                "{name} is a folder holding {} playlists",
+                selected.len() - before
+            );
+        }
+    }
+
+    // An export that is already there is added to, so that a playlist that has grown does not
+    // mean copying everything again.
+    let existing = Layout::new(output.to_path_buf()).export_pdb().is_file();
+    let mut writer = if existing {
+        println!("adding to the export already in {}", output.display());
+        DeviceExport::open(output)?
+    } else {
+        DeviceExport::create(output)?
+    };
+
+    // The categories of the library, made on the export so that the tags of a track can be put
+    // under the same ones. The ids are the export's own: `create_tag_category` hands them out,
+    // where the library has ids of its own that an export written by Rekordbox keeps.
+    let mut categories = BTreeMap::new();
+    let mut labels_by_tag = BTreeMap::new();
+    for tag in library.tags() {
+        if tag.is_category {
+            categories.insert(tag.id, writer.create_tag_category(&tag.name)?);
+        } else if tag.parent_id != 0 {
+            labels_by_tag.insert(tag.id, (tag.parent_id, tag.name.clone()));
+        }
+    }
+    let layout = writer.layout().clone();
+
+    // Rekordbox carries the profile of the DJ over to a device, so an export from a library
+    // holding one carries it as well.
+    if let Some(profile) = library.profile_file() {
+        copy_unless_present(&profile, &layout.dj_profile())?;
+    }
+
+    // A track held by more than one of the chosen playlists is one file on the device and one
+    // row of the database, with an entry per playlist naming it. The tracks are therefore
+    // gathered before anything is copied, so that looking at what the device already holds,
+    // rewriting the analysis of a track and copying its artwork is done once however many of the
+    // playlists hold it.
+    let mut entries: Vec<Vec<&LibraryTrack>> = Vec::new();
+    let mut distinct: Vec<&LibraryTrack> = Vec::new();
+    let mut gathered = BTreeSet::new();
+    for playlist in &selected {
+        let tracks = library.playlist_tracks(playlist.id);
+        println!("{}: {} tracks", playlist.name, tracks.len());
+        for track in &tracks {
+            if gathered.insert(track.id) {
+                distinct.push(track);
+            }
+        }
+        entries.push(tracks);
+    }
+    let wanted: usize = entries.iter().map(Vec::len).sum();
+    if wanted != distinct.len() {
+        println!(
+            "{} tracks between them, as {} of the entries name a track another playlist holds",
+            distinct.len(),
+            wanted - distinct.len()
+        );
+    }
+
+    let mut missing_audio = 0usize;
+    let mut without_analysis = 0usize;
+    let mut copied = 0usize;
+    let mut already_there = 0usize;
+    let mut replaced = 0usize;
+    // The row each track was given, so that the playlists can name the rows once they are made.
+    let mut rows: BTreeMap<u32, TrackId> = BTreeMap::new();
+
+    for track in &distinct {
+        let source = Path::new(&track.file_path);
+        if !source.is_file() {
+            missing_audio += 1;
+            eprintln!("  warning: no audio file at {}", track.file_path);
+            continue;
+        }
+
+        // Rekordbox holds the audio of a track under the artist and the album it names.
+        let destination = layout.contents_file(&track.artist, &track.album, &track.filename);
+        if let Some(dir) = destination.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // A file that is already on the device is left alone, which is what makes adding to an
+        // export cheap.
+        let was_there = destination.is_file();
+        if copy_unless_present(source, &destination)? {
+            copied += 1;
+            if was_there {
+                replaced += 1;
+                eprintln!(
+                    "  warning: copied {} again, as the file on the device had another size",
+                    track.filename
+                );
+            }
+        } else {
+            already_there += 1;
+        }
+
+        // The path the track has on the device, which is also what decides where its analysis
+        // files belong.
+        let on_device = match name_form {
+            NameForm::Device => destination.with_file_name(stored_name(&destination)?),
+            NameForm::Library => destination.clone(),
+        };
+        let device_path = on_device
+            .strip_prefix(layout.root())
+            .map(|path| format!("/{}", path.display()))
+            .unwrap_or_default();
+
+        let analysis = library.analysis_files(track);
+        if analysis.is_empty() {
+            without_analysis += 1;
+        }
+        // The paths of two tracks can lead to the same directory, so the name within it is
+        // chosen rather than assumed.
+        let analysis_dir = layout.anlz_dir_for_audio(&device_path);
+        let stem = choose_analysis_stem(&analysis_dir, &device_path)?;
+        for file in analysis {
+            let extension = file
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("DAT");
+            let destination = analysis_dir.join(format!("{stem}.{extension}"));
+            copy_analysis_file(&file, &destination, &device_path)?;
+        }
+
+        // Where the analysis files of a track belong follows from the path its audio has on the
+        // device, which the export works out itself when the track is added.
+        let artwork_path = artwork_for(&library, track, &mut writer)?;
+        let outcome = writer.add_track(&DeviceTrack {
+            file_path: device_path.clone(),
+            filename: file_name_of(&device_path).to_owned(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            genre: track.genre.clone(),
+            label: track.label.clone(),
+            comment: track.comment.clone(),
+            date_added: track.date_added.clone(),
+            artwork_path,
+            tempo: track.tempo_bpm(),
+            duration_secs: track.duration,
+            bitrate: track.bitrate,
+            sample_rate: track.sample_rate,
+            sample_depth: track.sample_depth,
+            file_size: track.file_size,
+            track_number: track.track_number,
+            disc_number: track.disc_number,
+            year: track.year,
+            rating: rekordcrate::util::Rating::from(track.rating),
+            play_count: track.play_count,
+            color: track.color.clone(),
+            file_type: track.file_type.clone(),
+            ..Default::default()
+        })?;
+        let track_id = outcome.id;
+        rows.insert(track.id, track_id);
+
+        // The tags of a track, put under the category the library holds them in.
+        let mut by_category: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
+        for tag in library.tags_of_track(track.id) {
+            if let Some((parent, name)) = labels_by_tag.get(tag) {
+                by_category.entry(*parent).or_default().push(name);
+            }
+        }
+        for (parent, labels) in by_category {
+            if let Some(category) = categories.get(&parent) {
+                writer.add_tags_to_track(track_id, *category, &labels)?;
+            }
+        }
+    }
+
+    let mut nodes = playlist_nodes(&mut writer)?;
+    let mut added = 0usize;
+    for (playlist, tracks) in selected.iter().zip(&entries) {
+        // The folders the playlist sits in are put on the device as well, so that it is found
+        // where it is in the library.
+        let parent = create_folders_of(&mut writer, &library, playlist, &mut nodes)?;
+        let key = (parent.0, playlist.name.clone());
+        let playlist_id = match nodes.get(&key) {
+            Some(id) => *id,
+            None => {
+                let id = writer.create_playlist(&playlist.name, parent)?;
+                nodes.insert(key, id);
+                id
+            }
+        };
+        for track in tracks {
+            // A track whose audio is not there was left out, so nothing names it.
+            let Some(track_id) = rows.get(&track.id) else {
+                continue;
+            };
+            writer.add_track_to_playlist(playlist_id, *track_id)?;
+            added += 1;
+        }
+    }
+    writer.save()?;
+
+    println!("wrote an export to {}", output.display());
+    println!(
+        "{} tracks: {copied} audio files copied, {already_there} already on the device",
+        rows.len()
+    );
+    println!("{added} playlist entries added");
+    if replaced > 0 {
+        println!("{replaced} audio files were copied again, as the ones on the device differed");
+    }
+    if missing_audio > 0 {
+        println!("{missing_audio} tracks were left out, as their audio file was not there");
+    }
+    if without_analysis > 0 {
+        println!("{without_analysis} tracks have no analysis files in the library");
+    }
+    Ok(())
+}
+
+/// The name that the device holds a file under, which is not always the name it was given.
+///
+/// A name holding a character outside ASCII can be stored in more than one form, and a file
+/// system is free to pick one: macOS writes the decomposed form to a FAT file system, so a file
+/// given a name holding "ö" is stored under a name holding "o" followed by a combining mark
+/// instead. Both forms find the file again from the machine that wrote it, but a player compares
+/// the name in the directory against the path the database holds, and those have to be the same.
+///
+/// The name is found by looking for the file the path leads to in the directory holding it, so
+/// that whatever the file system stored is what the export records.
+fn stored_name(path: &Path) -> CliResult<String> {
+    let given = || {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(parent) = path.parent() else {
+            return Ok(given());
+        };
+        let inode = path.metadata()?.ino();
+        for entry in std::fs::read_dir(parent)? {
+            let entry = entry?;
+            if entry.metadata().is_ok_and(|data| data.ino() == inode) {
+                if let Some(name) = entry.file_name().to_str() {
+                    return Ok(name.to_owned());
+                }
+            }
+        }
+    }
+    Ok(given())
+}
+
+/// Copies a file to a device unless the device already holds it, and says whether it copied.
+///
+/// A file of the same size is taken to be the same file. Nothing in a library holds a checksum of
+/// an audio file, so size is as far as this can go, but it does catch the case that matters: a
+/// file left half written by a copy that was interrupted is copied again rather than left as it
+/// is.
+fn copy_unless_present(source: &Path, destination: &Path) -> CliResult<bool> {
+    if let (Ok(source_data), Ok(destination_data)) = (source.metadata(), destination.metadata()) {
+        if source_data.len() == destination_data.len() {
+            return Ok(false);
+        }
+    }
+    if let Some(dir) = destination.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::copy(source, destination)?;
+    Ok(true)
+}
+
+/// Puts the folders that hold a playlist in the library on the device, and returns the one the
+/// playlist belongs in.
+///
+/// A folder that is already on the device is used as it is, so that two playlists from the same
+/// folder end up beside each other rather than in a folder each.
+fn create_folders_of(
+    writer: &mut DeviceExport,
+    library: &Library,
+    playlist: &rekordcrate::edb::LibraryPlaylist,
+    nodes: &mut BTreeMap<(u32, String), PlaylistTreeNodeId>,
+) -> CliResult<PlaylistTreeNodeId> {
+    // Walk up to the root of the tree, which gives the folders from the innermost outwards.
+    let mut names = Vec::new();
+    let mut parent_id = playlist.parent_id;
+    while parent_id != 0 {
+        let Some(folder) = library.playlist_by_id(parent_id) else {
+            break;
+        };
+        names.push(folder.name.clone());
+        parent_id = folder.parent_id;
+    }
+
+    let mut parent = PlaylistTreeNodeId(0);
+    for name in names.into_iter().rev() {
+        let key = (parent.0, name.clone());
+        parent = match nodes.get(&key) {
+            Some(id) => *id,
+            None => {
+                let id = writer.create_playlist_folder(&name, parent)?;
+                nodes.insert(key, id);
+                id
+            }
+        };
+    }
+    Ok(parent)
+}
+
+/// Copies the artwork of a track to the place the export holds it.
+///
+/// Puts the artwork of a track on the device and gives back the path a track row records for it,
+/// or an empty string when the library holds none.
+///
+/// The export decides where an image belongs and what it is named, and resizes it to the sizes a
+/// player looks for, so the image is handed to it rather than copied here.
+#[cfg(feature = "artwork")]
+fn artwork_for(
+    library: &Library,
+    track: &LibraryTrack,
+    writer: &mut DeviceExport,
+) -> CliResult<String> {
+    match library.file_below_pioneer(&track.artwork_path) {
+        Some(source) if source.is_file() => Ok(writer.import_artwork(&source)?),
+        _ => Ok(String::new()),
+    }
+}
+
+/// Without the `artwork` feature an export holds no images, so a track names none.
+#[cfg(not(feature = "artwork"))]
+fn artwork_for(
+    _library: &Library,
+    _track: &LibraryTrack,
+    _writer: &mut DeviceExport,
+) -> CliResult<String> {
+    Ok(String::new())
+}
+
+/// Collects the playlists that a node of the playlist tree stands for.
+///
+/// A playlist stands for itself, while a folder stands for every playlist within it, however
+/// deeply it is held.
+fn collect_playlists(
+    library: &Library,
+    node: &rekordcrate::edb::LibraryPlaylist,
+    found: &mut Vec<rekordcrate::edb::LibraryPlaylist>,
+) {
+    if !node.is_folder() {
+        found.push(node.clone());
+        return;
+    }
+    let mut children: Vec<_> = library
+        .playlists()
+        .iter()
+        .filter(|child| child.parent_id == node.id)
+        .collect();
+    children.sort_by_key(|child| (child.sort_order, child.id));
+    for child in children {
+        collect_playlists(library, child, found);
+    }
+}
+
+/// The name to give the analysis files of a track in the directory they belong in.
+///
+/// The directory follows from the path of the audio file, and the paths of two tracks can lead to
+/// the same one, which Rekordbox handles by counting the name up. A name already holding the
+/// analysis of this track is used again, so that writing the same track twice does not leave a
+/// second copy of it.
+fn choose_analysis_stem(dir: &Path, audio_path: &str) -> CliResult<String> {
+    for number in 0..10_000 {
+        let stem = format!("ANLZ{number:04}");
+        let candidate = dir.join(format!("{stem}.DAT"));
+        if !candidate.is_file() {
+            return Ok(stem);
+        }
+        // A file naming this track is the analysis of this track.
+        if analysis_names(&candidate)?.as_deref() == Some(audio_path) {
+            return Ok(stem);
+        }
+    }
+    Err(CliError::MissingArgument(
+        "a free name for the analysis files, as the directory is full",
+    ))
+}
+
+/// The audio file that an analysis file names, if it names one.
+fn analysis_names(path: &Path) -> CliResult<Option<String>> {
+    let data = std::fs::read(path)?;
+    let Ok(anlz) = ANLZ::read(&mut std::io::Cursor::new(data.as_slice())) else {
+        return Ok(None);
+    };
+    Ok(anlz
+        .sections
+        .iter()
+        .find_map(|section| match &section.content {
+            rekordcrate::anlz::Content::Path(content) => Some(content.path.to_string()),
+            _ => None,
+        }))
+}
+
+/// Copies an analysis file to a device, naming the path the audio file has there.
+///
+/// An analysis file names the audio file it was made for, which on the device is somewhere else
+/// than in the library it came from. A file that cannot be read is copied as it is, so that a
+/// kind of analysis this crate does not know is still carried over.
+fn copy_analysis_file(source: &Path, destination: &Path, audio_path: &str) -> CliResult<()> {
+    let data = std::fs::read(source)?;
+    let mut cursor = std::io::Cursor::new(data.as_slice());
+    let Ok(mut anlz) = ANLZ::read(&mut cursor) else {
+        copy_unless_present(source, destination)?;
+        return Ok(());
+    };
+    if !anlz.set_audio_path(audio_path) {
+        copy_unless_present(source, destination)?;
+        return Ok(());
+    }
+
+    let mut written = std::io::Cursor::new(Vec::new());
+    anlz.write_le(&mut written)
+        .map_err(rekordcrate::Error::from)?;
+    let written = written.into_inner();
+    // The file is rewritten rather than copied, so its size says nothing about the one it came
+    // from, and what the device holds is compared against what would be written instead.
+    if std::fs::read(destination).is_ok_and(|existing| existing == written) {
+        return Ok(());
+    }
+    if let Some(dir) = destination.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(destination, written)?;
+    Ok(())
+}
+
+/// Prints the playlists of a library as the tree they form.
+fn print_playlists(library: &Library, parent_id: u32, depth: usize) {
+    let mut nodes: Vec<_> = library
+        .playlists()
+        .iter()
+        .filter(|node| node.parent_id == parent_id)
+        .collect();
+    nodes.sort_by_key(|node| (node.sort_order, node.id));
+
+    for node in nodes {
+        let indent = "  ".repeat(depth);
+        if node.is_folder() {
+            println!("{indent}{}/", node.name);
+        } else {
+            let count = library.playlist_tracks(node.id).len();
+            println!("{indent}{} ({count} tracks)", node.name);
+        }
+        print_playlists(library, node.id, depth + 1);
+    }
+}
+
+/// The nodes of the playlist tree of an export, by the folder holding them and their name.
+///
+/// An export can be added to, so a folder or a playlist that is already on the device is used as
+/// it is rather than made again. Two playlists of the same name in different folders are
+/// different nodes, which is why the folder is part of the key.
+fn playlist_nodes(
+    writer: &mut DeviceExport,
+) -> CliResult<BTreeMap<(u32, String), PlaylistTreeNodeId>> {
+    fn walk(
+        nodes: Vec<rekordcrate::device::PlaylistNode>,
+        parent: u32,
+        index: &mut BTreeMap<(u32, String), PlaylistTreeNodeId>,
+    ) {
+        for node in nodes {
+            match node {
+                rekordcrate::device::PlaylistNode::Folder(folder) => {
+                    index.insert((parent, folder.name.clone()), folder.id);
+                    walk(folder.children, folder.id.0, index);
+                }
+                rekordcrate::device::PlaylistNode::Playlist(playlist) => {
+                    index.insert((parent, playlist.name), playlist.id);
+                }
+            }
+        }
+    }
+    let mut index = BTreeMap::new();
+    walk(writer.playlists()?, 0, &mut index);
+    Ok(index)
+}
+
+/// The name of the file a path names.
+fn file_name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
