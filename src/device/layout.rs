@@ -135,6 +135,29 @@ impl Layout {
             .join(directory(album, UNKNOWN_ALBUM))
             .join(cut_file_name(&replace_path_characters(filename)))
     }
+
+    /// The profile of the DJ, which an export carries a copy of.
+    #[must_use]
+    pub fn dj_profile(&self) -> PathBuf {
+        self.pioneer_dir().join("djprofile.nxs")
+    }
+
+    /// The directory holding the analysis files of the track with the given audio file.
+    ///
+    /// The path is the path of the audio file on the device, as the track row holds it, e.g.
+    /// `/Contents/Artist/Album/Track.mp3`.
+    #[must_use]
+    pub fn anlz_dir_for_audio(&self, device_audio_path: &str) -> PathBuf {
+        self.usbanlz_dir().join(anlz_folder(device_audio_path))
+    }
+
+    /// The analysis file with the given extension of the track with the given audio file, which
+    /// is one of `DAT`, `EXT` or `2EX`.
+    #[must_use]
+    pub fn anlz_file_for_audio(&self, device_audio_path: &str, extension: &str) -> PathBuf {
+        self.anlz_dir_for_audio(device_audio_path)
+            .join(format!("ANLZ0000.{extension}"))
+    }
 }
 
 /// Five-digit folder name Rekordbox files artwork `id` under: `id / 20 + 1`, zero-padded.

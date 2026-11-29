@@ -1332,6 +1332,55 @@ impl ANLZ {
 
         Ok(sections)
     }
+
+    /// Changes the path of the audio file that the analysis belongs to.
+    ///
+    /// Analysis files name the audio file they were made for, so copying them to a device means
+    /// changing that name to the path the audio file has there. Returns whether the file named
+    /// one at all, which not every kind of analysis file does.
+    ///
+    /// The sizes recorded in the file and in the section holding the path are adjusted to match
+    /// the new path.
+    pub fn set_audio_path(&mut self, audio_path: &str) -> bool {
+        let Some(section) = self
+            .sections
+            .iter_mut()
+            .find(|section| matches!(section.content, Content::Path(_)))
+        else {
+            return false;
+        };
+        let Content::Path(content) = &mut section.content else {
+            unreachable!("the section was just found by its content")
+        };
+
+        let path = NullWideString::from(audio_path);
+        // The length of the path is counted as part of the header of the section, so the content
+        // of the section is the path alone, with the terminator it ends with. A path so long that
+        // the sizes could not be recorded leaves the file as it was.
+        let Some(sizes) = u32::try_from(path.len())
+            .ok()
+            .and_then(|units| units.checked_add(1))
+            .and_then(|units| units.checked_mul(2))
+            .and_then(|path_size| {
+                let total_size = section.header.size.checked_add(path_size)?;
+                // The file header holds the size of the whole file.
+                let file_size = self
+                    .header
+                    .total_size
+                    .checked_sub(section.header.total_size)?
+                    .checked_add(total_size)?;
+                Some((total_size, file_size))
+            })
+        else {
+            return false;
+        };
+        let (total_size, file_size) = sizes;
+
+        content.path = path;
+        section.header.total_size = total_size;
+        self.header.total_size = file_size;
+        true
+    }
 }
 
 #[cfg(test)]
