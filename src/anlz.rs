@@ -214,6 +214,9 @@ pub struct Header {
 }
 
 impl Header {
+    /// The length of the `kind`, `size` and `total_size` that every header starts with.
+    pub const SIZE: u32 = 12;
+
     fn remaining_size(&self) -> u32 {
         self.size - 12
     }
@@ -913,6 +916,63 @@ pub enum Content {
     Unknown(#[br(args(header.clone()))] Unknown),
 }
 
+impl Content {
+    /// The kind of section that holds this kind of content.
+    ///
+    /// Content of an unknown kind does not record the kind it was read as, so it has none to give
+    /// and cannot be written as a section again.
+    pub fn kind(&self) -> Option<ContentKind> {
+        let kind = match self {
+            Self::BeatGrid(_) => ContentKind::BeatGrid,
+            Self::CueList(_) => ContentKind::CueList,
+            Self::ExtendedCueList(_) => ContentKind::ExtendedCueList,
+            Self::Path(_) => ContentKind::Path,
+            Self::VBR(_) => ContentKind::VBR,
+            Self::WaveformPreview(_) => ContentKind::WaveformPreview,
+            Self::TinyWaveformPreview(_) => ContentKind::TinyWaveformPreview,
+            Self::WaveformDetail(_) => ContentKind::WaveformDetail,
+            Self::WaveformColorPreview(_) => ContentKind::WaveformColorPreview,
+            Self::WaveformColorDetail(_) => ContentKind::WaveformColorDetail,
+            Self::Waveform3BandPreview(_) => ContentKind::Waveform3BandPreview,
+            Self::Waveform3BandDetail(_) => ContentKind::Waveform3BandDetail,
+            Self::Waveform3BandCalibration(_) => ContentKind::Waveform3BandCalibration,
+            Self::SongStructure(_) => ContentKind::SongStructure,
+            Self::Unknown(_) => return None,
+        };
+        Some(kind)
+    }
+
+    /// The length of the header of a section holding this kind of content.
+    ///
+    /// The fields that state how long the content is and the ones whose meaning is unknown are
+    /// counted as part of the header, so each kind of content has a header of its own length.
+    fn header_size(&self) -> u32 {
+        match self {
+            Self::Waveform3BandCalibration(_) => Header::SIZE + 2,
+            Self::Path(_) | Self::VBR(_) => Header::SIZE + 4,
+            Self::ExtendedCueList(_)
+            | Self::WaveformPreview(_)
+            | Self::TinyWaveformPreview(_)
+            | Self::Waveform3BandPreview(_) => Header::SIZE + 8,
+            Self::BeatGrid(_)
+            | Self::CueList(_)
+            | Self::WaveformDetail(_)
+            | Self::WaveformColorPreview(_)
+            | Self::WaveformColorDetail(_)
+            | Self::Waveform3BandDetail(_) => Header::SIZE + 12,
+            Self::SongStructure(_) => Header::SIZE + 20,
+            Self::Unknown(unknown) => Header::SIZE + unknown.header_data.len() as u32,
+        }
+    }
+
+    /// The bytes that this content is written as, which the sizes of a section are worked out from.
+    fn to_bytes(&self) -> crate::Result<Vec<u8>> {
+        let mut written = binrw::io::Cursor::new(Vec::new());
+        self.write_be(&mut written)?;
+        Ok(written.into_inner())
+    }
+}
+
 /// All beats in the track.
 #[binrw]
 #[derive(Debug, PartialEq, Eq)]
@@ -922,7 +982,7 @@ pub struct BeatGrid {
     unknown1: u32,
     /// Unknown field.
     ///
-    /// According to [@flesniak](https://github.com/flesniak), this is always `00800000`.
+    /// Rekordbox writes this as `00080000` in every analysis file of the reference export.
     unknown2: u32,
     /// Number of beats in this beatgrid.
     #[br(temp)]
@@ -932,6 +992,20 @@ pub struct BeatGrid {
     /// Beats in this beatgrid.
     #[br(count = len_beats)]
     pub beats: Vec<Beat>,
+}
+
+impl BeatGrid {
+    /// The value that the second unknown field of a beat grid is always written with.
+    const UNKNOWN2: u32 = 0x0008_0000;
+
+    /// Builds the beat grid of a track from its beats.
+    pub fn new(beats: Vec<Beat>) -> Self {
+        Self {
+            unknown1: 0,
+            unknown2: Self::UNKNOWN2,
+            beats,
+        }
+    }
 }
 
 /// List of cue points or loops (either hot cues or memory cues).
@@ -997,6 +1071,15 @@ pub struct Path {
     pub path: NullWideString,
 }
 
+impl Path {
+    /// Names the audio file that the analysis belongs to, by its path on the device.
+    pub fn new(audio_path: &str) -> Self {
+        Self {
+            path: NullWideString::from(audio_path),
+        }
+    }
+}
+
 /// Seek information for variable bitrate files (probably).
 #[binrw]
 #[derive(Debug, PartialEq, Eq)]
@@ -1028,6 +1111,19 @@ pub struct WaveformPreview {
     /// Waveform preview column data.
     #[br(count = len_preview)]
     pub data: Vec<WaveformPreviewColumn>,
+}
+
+impl WaveformPreview {
+    /// The value that the unknown field of a waveform preview is always written with.
+    const UNKNOWN: u32 = 0x0001_0000;
+
+    /// Builds the preview of a waveform from its columns.
+    pub fn new(data: Vec<WaveformPreviewColumn>) -> Self {
+        Self {
+            unknown: Self::UNKNOWN,
+            data,
+        }
+    }
 }
 
 /// Smaller version of the fixed-width monochrome preview of the track waveform.
@@ -1080,6 +1176,19 @@ pub struct WaveformDetail {
     pub data: Vec<WaveformPreviewColumn>,
 }
 
+impl WaveformDetail {
+    /// The value that the unknown field of a waveform detail is always written with.
+    const UNKNOWN: u32 = 0x0096_0000;
+
+    /// Builds the detailed waveform of a track from its columns.
+    pub fn new(data: Vec<WaveformPreviewColumn>) -> Self {
+        Self {
+            unknown: Self::UNKNOWN,
+            data,
+        }
+    }
+}
+
 /// Smaller version of the fixed-width colored preview of the track waveform.
 ///
 /// Used in `.EXT` files.
@@ -1105,6 +1214,13 @@ pub struct WaveformColorPreview {
     /// Waveform preview column data.
     #[br(count = len_entries)]
     pub data: Vec<WaveformColorPreviewColumn>,
+}
+
+impl WaveformColorPreview {
+    /// Builds the coloured preview of a waveform from its columns.
+    pub fn new(data: Vec<WaveformColorPreviewColumn>) -> Self {
+        Self { unknown: 0, data }
+    }
 }
 
 /// Variable-width large colored version of the track waveform.
@@ -1135,6 +1251,19 @@ pub struct WaveformColorDetail {
     /// so for each second of track audio there are 150 waveform detail entries.
     #[br(count = len_entries)]
     pub data: Vec<WaveformColorDetailColumn>,
+}
+
+impl WaveformColorDetail {
+    /// The value that the unknown field of a coloured waveform detail is always written with.
+    const UNKNOWN: u32 = 0x0096_0305;
+
+    /// Builds the detailed coloured waveform of a track from its columns.
+    pub fn new(data: Vec<WaveformColorDetailColumn>) -> Self {
+        Self {
+            unknown: Self::UNKNOWN,
+            data,
+        }
+    }
 }
 
 /// Smaller version of the fixed-width 3-band preview of the track waveform.
@@ -1365,6 +1494,42 @@ pub struct Section {
     pub content: Content,
 }
 
+impl Section {
+    /// Builds the section that holds some content, working out the sizes it records.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the content is of an unknown kind, which cannot be written as a section
+    /// because the kind it was read as is not recorded, or if it is too large for the size that a
+    /// section records to hold.
+    pub fn new(content: Content) -> crate::Result<Self> {
+        let Some(kind) = content.kind() else {
+            return Err(crate::Error::IntegrityError(
+                "content of an unknown kind cannot be written as a section",
+            ));
+        };
+
+        let written = content.to_bytes()?;
+        let Some(total_size) = u32::try_from(written.len())
+            .ok()
+            .and_then(|len| len.checked_add(Header::SIZE))
+        else {
+            return Err(crate::Error::IntegrityError(
+                "the content is too large for a section",
+            ));
+        };
+
+        Ok(Self {
+            header: Header {
+                kind,
+                size: content.header_size(),
+                total_size,
+            },
+            content,
+        })
+    }
+}
+
 /// ANLZ file section.
 ///
 /// The actual contents are not part of this struct and can parsed on-the-fly by iterating over the
@@ -1387,6 +1552,43 @@ pub struct ANLZ {
 }
 
 impl ANLZ {
+    /// The length of the header that an analysis file starts with.
+    pub const HEADER_SIZE: u32 = 28;
+
+    /// The header data that Rekordbox writes every analysis file with.
+    const HEADER_DATA: [u8; 16] = [
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ];
+
+    /// Builds the analysis file that holds some sections, working out the size it records.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sections together are too large for the size that an analysis file
+    /// records to hold.
+    pub fn new(sections: Vec<Section>) -> crate::Result<Self> {
+        let mut total_size = Self::HEADER_SIZE;
+        for section in &sections {
+            let Some(grown) = total_size.checked_add(section.header.total_size) else {
+                return Err(crate::Error::IntegrityError(
+                    "the sections are too large for an analysis file",
+                ));
+            };
+            total_size = grown;
+        }
+
+        Ok(Self {
+            header: Header {
+                kind: ContentKind::File,
+                size: Self::HEADER_SIZE,
+                total_size,
+            },
+            header_data: Self::HEADER_DATA.to_vec(),
+            sections,
+        })
+    }
+
     /// Changes the path of the audio file that the analysis belongs to.
     ///
     /// Analysis files name the audio file they were made for, so copying them to a device means
